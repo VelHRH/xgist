@@ -25,6 +25,7 @@ function createHarness({
   }
   const telegram = [];
   const github = [];
+  const githubCalls = [];
   const telegramCounts = new Map();
   let messageId = 1;
 
@@ -122,6 +123,8 @@ function createHarness({
       return Response.json({ ok: true, result });
     }
     if (target.startsWith("https://api.github.com/")) {
+      githubCalls.push({ method: options.method, url: target });
+      if (target.endsWith("/enable")) return new Response(null, { status: 204 });
       github.push(JSON.parse(options.body));
       return new Response(null, { status: githubStatus });
     }
@@ -131,6 +134,7 @@ function createHarness({
   return {
     fetch,
     github,
+    githubCalls,
     telegram,
     user(id) {
       const raw = values.get(`user:${id}`);
@@ -564,11 +568,24 @@ test("setup reminders honor the 24-hour boundary and move with new activity", as
 
   const resetAt = Date.parse(harness.user(130).setup.last_activity_at);
   await sendScheduledAt(harness, resetAt + DAY);
-  assert.equal(sentTo(harness, 130).length, 1);
-  assert.match(sentTo(harness, 130)[0], /XGist Free setup reminder/);
-  assert.match(sentTo(harness, 130)[0], /Guided setup · Step 1 of 3/);
+  const reminders = sentTo(harness, 130).filter((text) => /setup reminder/.test(text));
+  assert.equal(reminders.length, 1);
+  assert.match(reminders[0], /XGist Free setup reminder/);
+  assert.match(reminders[0], /Guided setup · Step 1 of 3/);
   assert.equal(harness.user(130).setup.abandonment_step, "account");
   assert.ok(harness.user(130).setup.reminder_delivered_at);
+});
+
+test("cron re-enables the digest workflow before dispatching it", async () => {
+  const harness = createHarness();
+
+  await sendScheduledAt(harness, Date.parse("2026-08-03T12:00:00.000Z"));
+
+  assert.deepEqual(harness.githubCalls.map(({ method, url }) => [method, url.split("/").at(-1)]), [
+    ["PUT", "enable"],
+    ["POST", "dispatches"],
+  ]);
+  assert.deepEqual(harness.github, [{ ref: "main", inputs: {} }]);
 });
 
 test("setup reminders resume the exact missing step with plan-aware controls", async () => {
@@ -1049,13 +1066,65 @@ test("the Free upgrade offer preserves the configured price and renewal", async 
     users: { 109: { sources: [], hours: [9] } },
     promo: Array.from({ length: 50 }, (_, index) => `used-${index}`),
   });
-  await sendUpdate(harness, message(109, "/pro"));
+  await sendUpdateAt(harness, message(109, "/pro"), Date.parse("2026-12-05T12:00:00.000Z"));
 
   const invoice = harness.telegram.find(({ method }) => method === "createInvoiceLink");
   assert.equal(invoice.params.prices[0].amount, 550);
   assert.equal(invoice.params.subscription_period, 2592000);
   assert.match(sentTo(harness, 109)[0], /550 Stars \/ month/);
   assert.match(sentTo(harness, 109)[0], /Renews automatically/);
+});
+
+test("Black Week halves the Pro subscription price until Nov 30 Kyiv time", async () => {
+  const harness = createHarness({
+    users: { 109: { sources: [], hours: [9] } },
+    promo: Array.from({ length: 50 }, (_, index) => `used-${index}`),
+  });
+  await sendUpdateAt(harness, message(109, "/pro"), Date.parse("2026-11-30T21:59:00.000Z"));
+
+  const invoice = harness.telegram.find(({ method }) => method === "createInvoiceLink");
+  assert.equal(invoice.params.prices[0].amount, 275);
+  assert.equal(invoice.params.subscription_period, 2592000);
+  assert.match(sentTo(harness, 109)[0], /<s>550<\/s> <b>275 Stars \/ month<\/b>/);
+  assert.match(sentTo(harness, 109)[0], /Black Week/);
+});
+
+test("Black Week offer reaches every Free user once and skips Pro users", async () => {
+  const now = Date.parse("2026-11-29T12:00:00.000Z");
+  const harness = createHarness({
+    users: {
+      140: { sources: ["naval"], hours: [9] },
+      141: { sources: [], hours: [9] },
+      142: { sources: ["naval"], hours: [9], pro_source: "paid",
+             paid_until: new Date(now + 10 * DAY).toISOString() },
+      143: { sources: ["naval"], hours: [9] },
+    },
+    whitelist: [143],
+    promo: Array.from({ length: 50 }, (_, index) => `used-${index}`),
+  });
+
+  await sendScheduledAt(harness, now);
+  await sendScheduledAt(harness, now + 3600 * 1000);
+
+  for (const id of [140, 141]) {
+    const offers = sentTo(harness, id).filter((text) => /Black Week deal/.test(text));
+    assert.equal(offers.length, 1);
+    assert.match(offers[0], /275 Stars \/ month/);
+    assert.equal(sentTo(harness, id).filter((text) => /Ready for more/.test(text)).length, 0);
+  }
+  assert.equal(sentTo(harness, 142).length, 0);
+  assert.equal(sentTo(harness, 143).length, 0);
+});
+
+test("Black Week offer stops after the sale ends", async () => {
+  const harness = createHarness({
+    users: { 140: { sources: ["naval"], hours: [9] } },
+    promo: Array.from({ length: 50 }, (_, index) => `used-${index}`),
+  });
+
+  await sendScheduledAt(harness, Date.parse("2026-11-30T22:00:00.000Z"));
+
+  assert.equal(sentTo(harness, 140).filter((text) => /Black Week/.test(text)).length, 0);
 });
 
 test("new and repeated start resume Watched account setup without losing progress", async () => {

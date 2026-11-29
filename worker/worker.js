@@ -212,12 +212,18 @@ export default {
   // each run via workflow_dispatch — those execute promptly and reliably.
   async scheduled(event, env, ctx) {
     ctx.waitUntil(Promise.all([
-      dispatchDigest(env, {}).then(async (resp) => {
+      enableDigestWorkflow(env).then(async (resp) => {
+        if (resp.status !== 204) {
+          console.log("cron enable failed:", resp.status, await resp.text());
+        }
+        return dispatchDigest(env, {});
+      }).then(async (resp) => {
         if (resp.status !== 204) {
           console.log("cron dispatch failed:", resp.status, await resp.text());
         }
       }),
       publishScheduled(env)
+        .then(() => sendBlackWeekOffers(env))
         .then(() => sendProInvites(env))
         .then(() => sendSetupReminders(env)),
     ]));
@@ -457,6 +463,13 @@ function dispatchDigest(env, inputs) {
       headers: ghHeaders(env),
       body: JSON.stringify({ ref: "main", inputs }),
     },
+  );
+}
+
+function enableDigestWorkflow(env) {
+  return fetch(
+    `https://api.github.com/repos/${env.GH_REPO}/actions/workflows/digest.yml/enable`,
+    { method: "PUT", headers: ghHeaders(env) },
   );
 }
 
@@ -1089,8 +1102,22 @@ async function handleAccountValidation(result, env) {
     ]] } });
 }
 
+const BLACK_WEEK_STARTS_AT = Date.parse("2026-11-22T22:00:00.000Z");
+const BLACK_WEEK_ENDS_AT = Date.parse("2026-11-30T22:00:00.000Z");
+
+function isBlackWeek(now = Date.now()) {
+  return now >= BLACK_WEEK_STARTS_AT && now < BLACK_WEEK_ENDS_AT;
+}
+
+function proPricing(env) {
+  const full = Number(env.PRO_PRICE_STARS || 550);
+  return isBlackWeek()
+    ? { full, price: Math.ceil(full / 2), sale: true }
+    : { full, price: full, sale: false };
+}
+
 async function createProInvoiceLink(env) {
-  const price = Number(env.PRO_PRICE_STARS || 550);
+  const { full, price, sale } = proPricing(env);
   const res = await tg(env, "createInvoiceLink", {
     title: "XGist Pro",
     description:
@@ -1101,20 +1128,53 @@ async function createProInvoiceLink(env) {
     prices: [{ label: "XGist Pro, 30 days", amount: price }],
     subscription_period: 2592000,
   });
-  return { price, res };
+  return { full, price, sale, res };
 }
 
 async function sendProOffer(env, chatId, intro = "") {
-  const { price, res } = await createProInvoiceLink(env);
+  const { full, price, sale, res } = await createProInvoiceLink(env);
   if (!res.ok) return res;
   return reply(env, chatId,
     intro +
-    `⭐ <b>XGist Pro</b> — ${price} Stars / month\n` +
+    (sale
+      ? `⭐ <b>XGist Pro</b> — <s>${full}</s> <b>${price} Stars / month</b>\n` +
+        `🖤 Black Week: half price for as long as you stay subscribed. Ends Nov 30.\n`
+      : `⭐ <b>XGist Pro</b> — ${price} Stars / month\n`) +
     `6 digest times a day · 25 watched accounts\n` +
     `Renews automatically; cancel anytime in Telegram Settings → My Stars.`,
     { reply_markup: { inline_keyboard: [[
       { text: `⭐ Subscribe — ${price} Stars/mo`, url: res.result },
     ]] } });
+}
+
+async function sendBlackWeekOffers(env) {
+  const now = Date.now();
+  if (!isBlackWeek(now)) return;
+  const ids = (await redis(env, "SMEMBERS", "uids")) || [];
+  if (!ids.length) return;
+  const [raws, whitelist, promo] = await Promise.all([
+    redis(env, "MGET", ...ids.map((id) => `user:${id}`)),
+    redis(env, "SMEMBERS", "whitelist"),
+    redis(env, "SMEMBERS", "promo"),
+  ]);
+  const whitelisted = new Set(whitelist || []);
+  const promotional = new Set(promo || []);
+  for (let i = 0; i < ids.length; i++) {
+    if (!raws[i]) continue;
+    const id = ids[i];
+    const user = JSON.parse(raws[i]);
+    if (user.black_week_offer_sent_at) continue;
+    const plan = effectivePlan(user, {
+      isAdmin: String(id) === String(env.ADMIN_ID),
+      whitelisted: whitelisted.has(id),
+      promotional: promotional.has(id),
+    });
+    if (plan.tier === "pro") continue;
+    user.black_week_offer_sent_at = new Date(now).toISOString();
+    user.pro_invite_sent_at ||= user.black_week_offer_sent_at;
+    await saveUser(env, id, user);
+    await sendProOffer(env, Number(id), "🖤 <b>Black Week deal</b>\n\n");
+  }
 }
 
 async function sendProInvites(env) {
