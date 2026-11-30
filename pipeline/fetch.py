@@ -243,7 +243,9 @@ def _viewer_error(handle: str, response: requests.Response,
                   payload: dict | None) -> None:
     message = str((payload or {}).get("error") or f"HTTP {response.status_code}")
     lowered = message.lower()
-    if response.status_code == 404 or "not found" in lowered or "does not exist" in lowered:
+    if (response.status_code == 404 or "not found" in lowered
+            or "does not exist" in lowered
+            or "reading 'result'" in lowered or "reading 'entities'" in lowered):
         raise SourceReadError(f"@{handle} not found: {message}")
     if "protected" in lowered or "private" in lowered:
         raise SourceReadError(f"@{handle} is protected: {message}")

@@ -539,6 +539,10 @@ class TwitterViewerFetchTest(unittest.TestCase):
         cases = [
             ({"success": False, "error": "User not found"}, 404),
             ({"success": False, "error": "Account is protected"}, 403),
+            ({"success": False, "error":
+              "Cannot read properties of undefined (reading 'result')"}, 500),
+            ({"success": False, "error":
+              "Cannot read properties of undefined (reading 'entities')"}, 500),
         ]
         for payload, status_code in cases:
             with self.subTest(payload=payload), \
